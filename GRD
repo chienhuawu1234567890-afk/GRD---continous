@@ -1,553 +1,573 @@
-# L-RRM versus Parametric Synthetic Data, v8. Base R only; source() executes.
-# Comparison outputs use the v7-compatible core simulation with matched empirical risk and frontier analysis.
-# Public: fixed X, treatment, visit schedule, oracle V and beta (oracle benchmarks).
-# Private: outcomes Y. Plug-in releases are NOT differentially private.
-options(stringsAsFactors=FALSE)
-getnum <- function(k,d) as.numeric(Sys.getenv(k,as.character(d)))
-getint <- function(k,d) as.integer(getnum(k,d))
-getbool <- function(k,d=FALSE) tolower(Sys.getenv(k,if(d)'true' else 'false')) %in% c('true','yes','1')
-SEED<-getint('LRRM_SEED',20261105); REPS<-getint('LRRM_REPS',5000)
-FULL<-getbool('LRRM_FULL'); OUT<-Sys.getenv('LRRM_OUT','LRRM_v8_results')
-BATCH<-getint('LRRM_BATCH',25); BOOT<-getint('LRRM_BOOT',200)
-BOOT_EVERY<-getint('LRRM_BOOT_EVERY',10); PRIV_EVERY<-getint('LRRM_PRIV_EVERY',10)
-RESUME<-getbool('LRRM_RESUME',TRUE); EPS<-getnum('LRRM_DP_EPS',0.9)
-DELTA<-getnum('LRRM_DP_DELTA',1e-5); CLIP_Y<-getnum('LRRM_DP_CLIP',10)
-CLIP_SCORE<-getnum('LRRM_SCORE_CLIP',10)
-# Sensitivity study is a separate collection of ALTERNATIVE DP releases.
-DP_SENS<-getbool('LRRM_DP_SENS',TRUE)
-DP_EVERY<-getint('LRRM_DP_EVERY',10)
-parse_grid<-function(k,default) {
-  v<-as.numeric(strsplit(Sys.getenv(k,default),',',fixed=TRUE)[[1]])
-  if(!length(v)||any(!is.finite(v)))stop('Invalid numeric grid: ',k)
-  unique(v)
-}
-EPS_GRID<-parse_grid('LRRM_EPS_GRID','0.3,0.5,0.9')
-CLIP_GRID<-parse_grid('LRRM_CLIP_GRID','5,10,20')
-# AUC matching is empirical, NOT formal DP equivalence.
-AUC_TOL<-getnum('LRRM_AUC_TOL',0.02)
-# Sensitivity generators shrink fitted within-patient covariance toward its diagonal.
-# These are deliberately different parametric generators; not DP and not oracle exact.
-SYN_SHRINK<-parse_grid('LRRM_SYN_SHRINK','0,0.25,0.5')
-if(any(SYN_SHRINK<0|SYN_SHRINK>1) || !any(SYN_SHRINK==0) ||
-   !is.finite(AUC_TOL) || AUC_TOL<=0 || AUC_TOL>0.5)
-  stop('Invalid synthetic covariance shrinkage or AUC tolerance')
+#!/usr/bin/env Rscript
+# Manuscript 3055302: versioned NEW simulation, not the missing original code.
+# Base R only. Run via Rscript (see README). No human DMC results are simulated.
+options(stringsAsFactors = FALSE, digits = 17, warn = 1)
+version <- "GRD-rerun-2026-12-19-v1"
 
-# Default: 5000 replicates per scenario, with bootstrap on every tenth replicate.
-# Each of the 500 selected replicates uses 200 bootstrap draws per eligible method.
-# Quick check: LRRM_REPS=10 LRRM_BOOT=30 LRRM_OUT=LRRM_smoke Rscript <script.R>
-
-if(any(!is.finite(c(SEED,REPS,BATCH,BOOT,BOOT_EVERY,PRIV_EVERY,EPS,DELTA,CLIP_Y,CLIP_SCORE))) ||
-   REPS<2 || BATCH<1 || BOOT<0 || (BOOT>0 && BOOT<30) || BOOT_EVERY<1 ||
-   PRIV_EVERY<1 || DP_EVERY<1 || any(EPS_GRID<=0|EPS_GRID>=1) || any(CLIP_GRID<=0) || EPS<=0 || EPS>=1 || DELTA<=0 || DELTA>=1 ||
-   CLIP_Y<=0 || CLIP_SCORE<=0) stop('Invalid configuration; classic Gaussian calibration requires 0<epsilon<1')
-N_GRID<-if(FULL)c(100L,300L,500L,1000L) else c(100L,300L)
-T_GRID<-if(FULL)c(3L,5L,10L) else 5L
-GAMMA<-c(0,.25,.5,.75,1) # same grid in pilot and full runs
-EFFECT<-c(0,.25); CORR<-if(FULL)c('AR1','CS') else 'AR1'
-BETA_BASE<-c(1,.4,.3,0); D_RE<-matrix(c(.6,.12,.12,.15),2,2)
-SIG<-.8; RHO<-.4; Z975<-qnorm(.975)
-CAL_MULT<-sqrt(2*log(1.25/DELTA))/EPS
-DP_Y_SD<-2*CLIP_Y*CAL_MULT; DP_SCORE_SD<-2*CLIP_SCORE*CAL_MULT
-sym<-function(a)(a+t(a))/2
-sqrtm<-function(a){e<-eigen(sym(a),symmetric=TRUE);if(min(e$values)< -1e-7)stop('Not PSD');
- e$vectors%*%diag(sqrt(pmax(e$values,0)),length(e$values))%*%t(e$vectors)}
-make_V<-function(tt,corr){z<-cbind(1,tt);m<-length(tt)
- r<-if(corr=='AR1')SIG^2*RHO^abs(outer(seq_len(m),seq_len(m),'-')) else
-   SIG^2*(RHO+(1-RHO)*diag(m));sym(z%*%D_RE%*%t(z)+r)}
-make_design<-function(trt,tt)lapply(trt,function(a)cbind(1,tt,a,a*tt))
-make_data<-function(n,T,effect,corr,trt=NULL,beta=NULL,V=NULL){tt<-seq(0,1,length.out=T)
- if(is.null(trt))trt<-sample(rep(c(0L,1L),length.out=n))
- if(is.null(beta)){beta<-BETA_BASE;beta[4]<-effect}
- if(is.null(V))V<-make_V(tt,corr)
- X<-make_design(trt,tt);mu<-t(vapply(X,function(x)drop(x%*%beta),numeric(T)))
- Y<-mu+matrix(rnorm(n*T),n,T)%*%t(sqrtm(V))
- list(Y=Y,mu=mu,X=X,V=V,trt=trt,tt=tt,beta=beta,corr=corr)}
-replace_Y<-function(d,Y){d$Y<-Y;d}
-gls<-function(d,Y,V){vi<-solve(V);h<-numeric(4);H<-matrix(0,4,4)
- for(i in seq_len(nrow(Y))){x<-d$X[[i]];H<-H+crossprod(x,vi%*%x)
-  h<-h+drop(crossprod(x,vi%*%Y[i,]))}
- vc<-solve(H);list(beta=drop(vc%*%h),vcov=vc,H=H)}
-fit_moments<-function(d){T<-ncol(d$Y);xx<-do.call(rbind,d$X)
- b<-drop(qr.solve(xx,as.vector(t(d$Y))))
- for(k in seq_len(3)){mu<-t(vapply(d$X,function(x)drop(x%*%b),numeric(T)))
-  vv<-cov(d$Y-mu);ee<-eigen(sym(vv),symmetric=TRUE)
-  vv<-sym(ee$vectors%*%diag(pmax(ee$values,1e-5),T)%*%t(ee$vectors))
-  b<-gls(d,d$Y,vv)$beta}
- list(mu=t(vapply(d$X,function(x)drop(x%*%b),numeric(T))),V=vv,beta=b)}
-release_lrrm<-function(d,g,mom){if(g==1)return(d$Y) # exact consistency
- mom$mu+g*(d$Y-mom$mu)+matrix(rnorm(length(d$Y)),nrow(d$Y))%*%
- t(sqrtm((1-g*g)*mom$V))}
-release_syn<-function(d,mom,shrink=0){
-  Vsyn <- (1-shrink)*mom$V + shrink*diag(diag(mom$V))
-  mom$mu+matrix(rnorm(length(d$Y)),nrow(d$Y))%*%t(sqrtm(Vsyn))
+# ---- Model and exact / direct simulation engine -----------------------------
+scenarios <- data.frame(
+  scenario=c("matched","mean_lower","mean_higher","scale_small","scale_large",
+             "heteroscedastic","heavy_t5","skew_lognormal","combined_shift_scale_heavy"),
+  common_mean=c(-.58,-1.58,.42,-.58,-.58,-.58,-.58,-.58,.42),
+  sd1=c(1,1,1,.75,1.5,1,1,1,1), sd2=c(1,1,1,.75,1.5,1.5,1,1,1.5),
+  sd3=c(1,1,1,.75,1.5,2,1,1,2),
+  error=c(rep("normal",6),"t5","lognormal","t5"))
+etas <- c(0,.05,.10,.15,.30,.50)
+sizes <- c(360L,450L,540L,720L,900L,1200L,1500L,1800L,2400L)
+epsilon <- function(eta) ifelse(eta==0, Inf, log(1+3*(1-eta)/eta))
+spending <- function(t, alpha=.045) {
+  ans <- numeric(length(t)); i <- t>0
+  ans[i] <- 2*pnorm(-qnorm(1-alpha/2)/sqrt(t[i]))
+  ans
 }
-row_norm<-function(x)sqrt(rowSums(x^2))
-clip_rows<-function(x,B)x*pmin(1,B/pmax(row_norm(x),1e-12))
-score_parts<-function(d){vi<-solve(d$V);n<-nrow(d$Y);scores<-matrix(0,n,4);H<-matrix(0,4,4)
- for(i in seq_len(n)){x<-d$X[[i]];scores[i,]<-drop(crossprod(x,vi%*%d$Y[i,]))
-  H<-H+crossprod(x,vi%*%x)}
- list(scores=scores,H=H)}
-# DP guarantees for one ALTERNATIVE output, replacement of ONE outcome trajectory
-# at a fixed public design row. Clipping bounds L2 sensitivity by 2B.
-release_dp_y<-function(d,B=CLIP_Y,epsilon=EPS){
- cl<-clip_rows(d$Y,B); noise_sd<-2*B*sqrt(2*log(1.25/DELTA))/epsilon
- list(Y=cl+matrix(rnorm(length(d$Y),sd=noise_sd),nrow(d$Y)),
-  clipped=cl,noise_sd=noise_sd,rate=mean(row_norm(d$Y)>B),
-  distortion=mean((cl-d$Y)^2))}
-
-release_dp_score<-function(d,B=CLIP_SCORE,epsilon=EPS){
- s<-score_parts(d);cl<-clip_rows(s$scores,B)
- noise_sd<-2*B*sqrt(2*log(1.25/DELTA))/epsilon
- noise<-rnorm(4,sd=noise_sd);vc<-solve(s$H)
- beta<-drop(vc%*%(colSums(cl)+noise));
- # Working variance: un-clipped Gaussian sampling variance + calibrated noise.
- # Not generally exact after clipping; empirically validated below.
- vv<-vc+noise_sd^2*tcrossprod(vc)
- list(est=beta[4],se=sqrt(vv[4,4]),rate=mean(row_norm(s$scores)>B),
-  distortion=mean((cl-s$scores)^2),
-  clip_shift=drop(vc%*%colSums(cl-s$scores))[4],
-  noise_beta_sd=noise_sd*sqrt(sum(vc[4,]^2)),noise_sd=noise_sd)}
-# Fixed-design parametric bootstrap: generate a fresh confidential sample under
-# fitted beta and V, refit moments, release anew, and re-estimate.
-# It targets the fitted-model repeated-sampling SD, not a DP guarantee.
-bootstrap_se<-function(d,method,g,B){mom0<-fit_moments(d);n<-nrow(d$Y);T<-ncol(d$Y)
- vals<-numeric(B);center<-t(vapply(d$X,function(x)drop(x%*%mom0$beta),numeric(T)))
- root<-sqrtm(mom0$V)
- for(b in seq_len(B)){db<-replace_Y(d,center+matrix(rnorm(n*T),n,T)%*%t(root))
-  mb<-fit_moments(db)
-  yb<-if(method=='lrrm_plugin')release_lrrm(db,g,mb) else release_syn(db,mb)
-  vals[b]<-gls(db,yb,mb$V)$beta[4]}
- sd(vals)}
-# Oracle and practical attackers differ only in auxiliary parameters.
-# Practical attacker knows public beta baseline with zero interaction and public V.
-# Candidate-specific mean used for members and holdouts (fixes v4 normalization).
-features<-function(Y,mu,V)(Y-mu)%*%solve(sqrtm(V))
-dist2<-function(A,B)pmax(outer(rowSums(A^2),rowSums(B^2),'+')-2*tcrossprod(A,B),0)
-auc_score<-function(member,nonmember){n<-length(member);m<-length(nonmember)
- if(!n||!m)return(NA_real_)
- z<-rank(c(member,nonmember),ties.method='average')
- (sum(z[seq_len(n)])-n*(n+1)/2)/(n*m)}
-attack_once<-function(d,Y,hold,kind,aux){
- bet<-if(aux=='oracle')d$beta else BETA_BASE
- mu_train<-t(vapply(d$X,function(x)drop(x%*%bet),numeric(ncol(d$Y))))
- mu_hold<-t(vapply(hold$X,function(x)drop(x%*%bet),numeric(ncol(d$Y))))
- A<-features(d$Y,mu_train,d$V);B<-features(Y,mu_train,d$V)
- H<-features(hold$Y,mu_hold,d$V)
- D1<-dist2(A,B);D0<-dist2(H,B)
- D1[outer(d$trt,d$trt,'!=')]<-Inf
- D0[outer(hold$trt,d$trt,'!=')]<-Inf
- nearest<-max.col(-D1,ties.method='first')
- sc1<- -apply(D1,1,min);sc0<- -apply(D0,1,min)
- c(linkage=if(kind=='lrrm')mean(nearest==seq_len(nrow(A))) else NA_real_,
-  reconstruction=mean((d$Y-Y[nearest,,drop=FALSE])^2),
-  membership_auc=auc_score(sc1,sc0))}
-privacy_attack<-function(d,Y,hold,kind){a<-attack_once(d,Y,hold,kind,'oracle')
- b<-attack_once(d,Y,hold,kind,'practical')
- c(linkage_oracle=unname(a['linkage']),linkage_practical=unname(b['linkage']),
-   reconstruction_oracle=unname(a['reconstruction']),reconstruction_practical=unname(b['reconstruction']),
-   mia_auc_oracle=unname(a['membership_auc']),mia_auc_practical=unname(b['membership_auc']),
-   paired_release_mse=if(kind=='lrrm')mean((d$Y-Y)^2) else NA_real_)}
-PR_NAMES<-c('linkage_oracle','linkage_practical','reconstruction_oracle',
- 'reconstruction_practical','mia_auc_oracle','mia_auc_practical','paired_release_mse')
-make_row<-function(d,Y,method,g,r,s,mom,hold,do_boot,ref_plugin){
- isplug<-method=='lrrm_plugin'||grepl('^synthetic_plugin',method);isdp<-method=='dp_y'
- Vwork<-if(isplug)mom$V else if(isdp)d$V+diag(DP_Y_SD^2,ncol(d$Y)) else d$V
- f<-gls(d,Y,Vwork);est<-f$beta[4];se0<-sqrt(f$vcov[4,4])
- mult<-if(method=='lrrm_plugin')2-g*g else if(grepl('^synthetic_plugin',method))2 else 1
- se<-se0*sqrt(mult)
- sb<-if(isplug&&do_boot && method %in% c('lrrm_plugin','synthetic_plugin'))bootstrap_se(d,method,g,BOOT) else NA_real_
- pp<-setNames(rep(NA_real_,length(PR_NAMES)),PR_NAMES)
- if(method=='original')pp[c('linkage_oracle','linkage_practical','reconstruction_oracle',
-   'reconstruction_practical','paired_release_mse')]<-c(1,1,0,0,0)
- else if(!is.null(hold)&&!isdp)pp<-privacy_attack(d,Y,hold,if(grepl('lrrm',method))'lrrm' else 'synthetic')
- consistency<-if(method=='lrrm_plugin'&&g==1)max(abs(f$beta-ref_plugin$beta)) else NA_real_
- if(is.finite(consistency)&&consistency>1e-9)stop('gamma=1 consistency failure')
-  se_consistency<-if(method=='lrrm_plugin'&&g==1)
-    abs(se-sqrt(ref_plugin$vcov[4,4])) else NA_real_
-  if(is.finite(se_consistency)&&se_consistency>1e-9)stop('gamma=1 SE consistency failure')
- cbind(data.frame(scenario_id=s,n=nrow(d$Y),T=ncol(d$Y),beta3=d$beta[4],corr=d$corr,
-  rep=r,gamma=g,method=method,estimate=est,se_analytic=se,se_boot=sb,
-  reject=as.integer(abs(est/se)>Z975),cover=as.integer(abs(est-d$beta[4])<=Z975*se),
-  reject_boot=if(is.finite(sb)&&sb>0)as.integer(abs(est/sb)>Z975) else NA_integer_,
-  cover_boot=if(is.finite(sb)&&sb>0)as.integer(abs(est-d$beta[4])<=Z975*sb) else NA_integer_,
-  gamma1_beta_maxdiff=consistency,gamma1_se_diff=se_consistency,
-  clip_rate=NA_real_,clip_distortion=NA_real_,clip_beta_shift=NA_real_,
-  dp_noise_sd=if(isdp)DP_Y_SD else NA_real_,dp_beta_noise_sd=NA_real_),
-  as.data.frame(as.list(pp))) }
-score_row<-function(d,r,s){z<-release_dp_score(d)
- cbind(data.frame(scenario_id=s,n=nrow(d$Y),T=ncol(d$Y),beta3=d$beta[4],corr=d$corr,
- rep=r,gamma=NA_real_,method='dp_score',estimate=z$est,se_analytic=z$se,se_boot=NA_real_,
- reject=as.integer(abs(z$est/z$se)>Z975),cover=as.integer(abs(z$est-d$beta[4])<=Z975*z$se),
- reject_boot=NA_integer_,cover_boot=NA_integer_,gamma1_beta_maxdiff=NA_real_,gamma1_se_diff=NA_real_,
- clip_rate=z$rate,clip_distortion=z$distortion,clip_beta_shift=z$clip_shift,
- dp_noise_sd=DP_SCORE_SD,dp_beta_noise_sd=z$noise_beta_sd),
- as.data.frame(as.list(setNames(rep(NA_real_,length(PR_NAMES)),PR_NAMES))))}
-scenario_seed<-function(s,r)as.integer((as.double(SEED)+1000003*as.double(s)+7919*as.double(r))%%2147483646+1)
-run_rep<-function(s,z,r){set.seed(scenario_seed(s,r));d<-make_data(z$n,z$T,z$beta3,z$corr)
- mom<-fit_moments(d);hold<-if(r%%PRIV_EVERY==0)make_data(z$n,z$T,z$beta3,z$corr) else NULL
- boot_now<-BOOT>0&&r%%BOOT_EVERY==0
- ref_plugin<-gls(d,d$Y,mom$V)
- add<-function(Y,method,g=NA_real_)make_row(d,Y,method,g,r,s,mom,hold,boot_now,ref_plugin)
- rr<-list();rr[[1]]<-add(d$Y,'original');rr[[2]]<-add(release_syn(d,list(mu=d$mu,V=d$V)),'synthetic_oracle')
- rr[[3]]<-add(release_syn(d,mom),'synthetic_plugin')
-  for(sh in SYN_SHRINK[SYN_SHRINK>0]){
-    nm<-sprintf('synthetic_plugin_shrink_%03d',round(100*sh))
-    rr[[length(rr)+1L]]<-add(release_syn(d,mom,shrink=sh),nm)
-  }
- dp<-release_dp_y(d);rr[[length(rr)+1L]]<-add(dp$Y,'dp_y')
- rr[[length(rr)]]$clip_rate<-dp$rate;rr[[length(rr)]]$clip_distortion<-dp$distortion
- rr[[length(rr)+1L]]<-score_row(d,r,s)
- for(g in GAMMA){rr[[length(rr)+1L]]<-add(release_lrrm(d,g,list(mu=d$mu,V=d$V)),'lrrm_oracle',g)
-  rr[[length(rr)+1L]]<-add(release_lrrm(d,g,mom),'lrrm_plugin',g)}
- do.call(rbind,rr)}
-# DP sensitivity: every configuration is an ALTERNATIVE mechanism, NOT a
-# jointly DP release.  Diagnostics here use the confidential simulated data.
-dp_sensitivity_rep<-function(s,z,r){
-  set.seed(scenario_seed(s,r)); d<-make_data(z$n,z$T,z$beta3,z$corr)
-  H<-score_parts(d)$H
-  out<-vector('list',length(EPS_GRID)*length(CLIP_GRID)*2L);j<-0L
-  for(epsilon in EPS_GRID)for(B in CLIP_GRID){
-    yy<-release_dp_y(d,B,epsilon)
-    fit<-gls(d,yy$Y,d$V+diag(yy$noise_sd^2,ncol(d$Y)))
-    se<-sqrt(fit$vcov[4,4]); est<-fit$beta[4]
-    shift<-gls(d,yy$clipped,d$V+diag(yy$noise_sd^2,ncol(d$Y)))$beta[4]-
-      gls(d,d$Y,d$V+diag(yy$noise_sd^2,ncol(d$Y)))$beta[4]
-    j<-j+1L;out[[j]]<-data.frame(scenario_id=s,n=z$n,T=z$T,beta3=z$beta3,
-      corr=z$corr,rep=r,method='dp_y',epsilon=epsilon,delta=DELTA,clip_bound=B,
-      estimate=est,se=se,reject=as.integer(abs(est/se)>Z975),
-      cover=as.integer(abs(est-z$beta3)<=Z975*se),clip_rate=yy$rate,
-      clip_distortion=yy$distortion,clip_beta_shift=shift,
-      noise_sd=yy$noise_sd,noise_beta_sd=NA_real_)
-    ss<-release_dp_score(d,B,epsilon)
-    j<-j+1L;out[[j]]<-data.frame(scenario_id=s,n=z$n,T=z$T,beta3=z$beta3,
-      corr=z$corr,rep=r,method='dp_score',epsilon=epsilon,delta=DELTA,clip_bound=B,
-      estimate=ss$est,se=ss$se,reject=as.integer(abs(ss$est/ss$se)>Z975),
-      cover=as.integer(abs(ss$est-z$beta3)<=Z975*ss$se),clip_rate=ss$rate,
-      clip_distortion=ss$distortion,clip_beta_shift=ss$clip_shift,
-      noise_sd=ss$noise_sd,noise_beta_sd=ss$noise_beta_sd)
-  }
-  do.call(rbind,out)
+upper_cp <- function(x, n, gamma) {
+  out <- rep(1,length(x)); ok <- x<n
+  out[ok] <- qbeta(1-gamma,x[ok]+1,n-x[ok]); out
 }
-dp_sensitivity_summary<-function(dat){
- if(!nrow(dat))return(NULL)
- k<-interaction(dat$scenario_id,dat$method,dat$epsilon,dat$clip_bound,drop=TRUE)
- do.call(rbind,lapply(split(dat,k),function(z){
-   a<-z[1,c('scenario_id','n','T','beta3','corr','method','epsilon','delta','clip_bound')]
-   a$reps<-nrow(z);a$bias<-mean(z$estimate-z$beta3)
-   a$rmse<-sqrt(mean((z$estimate-z$beta3)^2))
-   a$empirical_sd<-sd_na(z$estimate);a$mean_se<-mean(z$se)
-   a$se_ratio<-a$mean_se/a$empirical_sd
-   a$type1_or_power<-mean(z$reject);a$coverage<-mean(z$cover)
-   a$reject_mcse<-sqrt(a$type1_or_power*(1-a$type1_or_power)/a$reps)
-   a$coverage_mcse<-sqrt(a$coverage*(1-a$coverage)/a$reps)
-   a$mean_clip_rate<-mean(z$clip_rate)
-   a$mean_clip_distortion<-mean(z$clip_distortion)
-   a$mean_clip_beta_shift<-mean(z$clip_beta_shift)
-   a$mean_noise_sd<-mean(z$noise_sd)
-   a$mean_noise_beta_sd<-mean_na(z$noise_beta_sd)
-   a
- }))
+lower_cp <- function(x,n,gamma) {
+  out <- rep(0,length(x)); ok <- x>0
+  out[ok] <- qbeta(gamma,x[ok],n-x[ok]+1); out
 }
-mean_na<-function(x)if(!length(x)||all(is.na(x)))NA_real_ else mean(x,na.rm=TRUE)
-sd_na<-function(x)if(sum(is.finite(x))<2)NA_real_ else sd(x[is.finite(x)])
-summary_method<-function(dat){key<-c('scenario_id','n','T','beta3','corr','method','gamma')
- group<-interaction(dat$scenario_id,dat$method,ifelse(is.na(dat$gamma),'NA',as.character(dat$gamma)),drop=TRUE)
- do.call(rbind,lapply(split(dat,group),function(z){a<-z[1,key,drop=FALSE];a$reps<-nrow(z)
-  a$bias<-mean(z$estimate-z$beta3);a$rmse<-sqrt(mean((z$estimate-z$beta3)^2))
-  a$empirical_sd<-sd(z$estimate);a$mean_se<-mean_na(z$se_analytic)
-  a$se_ratio<-a$mean_se/a$empirical_sd
-  for(k in c('reject','cover','reject_boot','cover_boot','clip_rate','clip_distortion',
-             'clip_beta_shift','dp_beta_noise_sd','gamma1_beta_maxdiff','gamma1_se_diff',PR_NAMES)){
-    a[[paste0('mean_',k)]]<-mean_na(z[[k]])
-    a[[paste0('n_',k)]]<-sum(is.finite(z[[k]]))}
-  a$boot_n<-sum(is.finite(z$se_boot));a$mean_boot_se<-mean_na(z$se_boot)
-  a$boot_se_ratio<-a$mean_boot_se/a$empirical_sd
-  zb<-z[is.finite(z$se_boot),,drop=FALSE]
-  a$boot_subset_empirical_sd<-sd_na(zb$estimate)
-  a$boot_subset_analytic_se<-mean_na(zb$se_analytic)
-  a$boot_subset_analytic_se_ratio<-a$boot_subset_analytic_se/a$boot_subset_empirical_sd
-  a$boot_subset_se_ratio<-a$mean_boot_se/a$boot_subset_empirical_sd
-  a$boot_subset_analytic_coverage<-mean_na(zb$cover)
-  a$boot_subset_bootstrap_coverage<-mean_na(zb$cover_boot)
-  a$boot_subset_analytic_rejection<-mean_na(zb$reject)
-  a$boot_subset_bootstrap_rejection<-mean_na(zb$reject_boot)
-  a$reject_mcse<-sqrt(a$mean_reject*(1-a$mean_reject)/a$reps)
-  a$cover_mcse<-sqrt(a$mean_cover*(1-a$mean_cover)/a$reps)
-  a$boot_cover_mcse<-if(a$n_cover_boot>0)sqrt(a$mean_cover_boot*(1-a$mean_cover_boot)/a$n_cover_boot) else NA_real_
-  a}))}
-# Matched methods within SAME confidential dataset, paired squared-error difference.
-paired_summary<-function(dat){base<-subset(dat,method=='synthetic_plugin')
- out<-list();j<-0L
- for(g in GAMMA){target<-subset(dat,method=='lrrm_plugin'&gamma==g)
-  if(nrow(target)!=nrow(base))stop('Paired rows missing')
-  aa<-merge(target[,c('rep','estimate','beta3')],base[,c('rep','estimate')],by='rep',suffixes=c('_lrrm','_syn'))
-  dif<-(aa$estimate_lrrm-aa$beta3)^2-(aa$estimate_syn-aa$beta3)^2
-  j<-j+1L;out[[j]]<-data.frame(scenario_id=dat$scenario_id[1],n=dat$n[1],T=dat$T[1],
-   beta3=dat$beta3[1],corr=dat$corr[1],gamma=g,reps=length(dif),
-   mean_mse_difference=mean(dif),paired_mcse=sd(dif)/sqrt(length(dif)),
-   ci_lower=mean(dif)-Z975*sd(dif)/sqrt(length(dif)),
-   ci_upper=mean(dif)+Z975*sd(dif)/sqrt(length(dif)))}
- do.call(rbind,out)}
-# Compare plug-in releases using the same simulated dataset and holdout per replicate.
-joint_comparison <- function(dat, summary, paired) {
-  metrics <- c('rmse', 'mean_reject', 'mean_cover', 'mean_linkage_practical',
-               'mean_mia_auc_practical', 'mean_reconstruction_practical')
-  attack_metrics <- c('mia_auc_practical', 'reconstruction_practical')
-  synthetic <- subset(dat, method == 'synthetic_plugin')
-  synthetic_summary <- subset(summary, method == 'synthetic_plugin')
-  rows <- lapply(seq_len(nrow(paired)), function(i) {
-    result <- paired[i, , drop = FALSE]
-    gamma <- result$gamma
-    refraction <- dat[dat$method == 'lrrm_plugin' & dat$gamma %in% gamma, ]
-    refraction_summary <- summary[summary$method == 'lrrm_plugin' &
-                                  summary$gamma %in% gamma, ]
-    result$rejection_metric <- if (result$beta3 == 0) 'type_I_error' else 'power'
-    result$release_status <- if (gamma == 1) 'unprotected_reference' else 'perturbed'
-    for (metric in metrics) {
-      result[[paste0(metric, '_lrrm')]] <- refraction_summary[[metric]]
-      result[[paste0(metric, '_synthetic')]] <- synthetic_summary[[metric]]
-    }
-    attacks <- merge(refraction[, c('rep', attack_metrics)],
-                     synthetic[, c('rep', attack_metrics)], by = 'rep',
-                     suffixes = c('_lrrm', '_synthetic'))
-    for (metric in attack_metrics) {
-      difference <- attacks[[paste0(metric, '_lrrm')]] -
-                    attacks[[paste0(metric, '_synthetic')]]
-      difference <- difference[is.finite(difference)]
-      count <- length(difference)
-      average <- mean_na(difference)
-      mcse <- if (count > 1L) sd(difference) / sqrt(count) else NA_real_
-      result[[paste0(metric, '_pairs')]] <- count
-      result[[paste0(metric, '_difference')]] <- average
-      result[[paste0(metric, '_ci_lower')]] <- average - Z975 * mcse
-      result[[paste0(metric, '_ci_upper')]] <- average + Z975 * mcse
-    }
-    result
-  })
-  do.call(rbind, rows)
+wald_fast <- function(S,Q,n,tol=1e-12) {
+  a <- S[,1]-S[,3]; b <- S[,2]-S[,3]
+  v11 <- (Q[,1]+Q[,3]-a*a/n)/(n-1)
+  v22 <- (Q[,2]+Q[,3]-b*b/n)/(n-1)
+  v12 <- (Q[,3]-a*b/n)/(n-1)
+  det <- v11*v22-v12*v12
+  good <- is.finite(v11)&is.finite(v22)&is.finite(v12)&is.finite(det)&
+    v11>0&v22>0&det>tol*v11*v22
+  w <- rep(NA_real_,length(a))
+  w[good] <- (v22[good]*a[good]^2-2*v12[good]*a[good]*b[good]+
+                v11[good]*b[good]^2)/(n*det[good])
+  w[is.finite(w)&w<0&w>= -1e-10] <- 0
+  w[!is.finite(w)|w<0] <- NA_real_
+  w
 }
-
-plot_joint_comparison <- function(summary, path) {
-  selected <- subset(summary, method=='lrrm_plugin' | grepl('^synthetic_plugin',method))
-  selected <- selected[is.finite(selected$mean_mia_auc_practical),,drop=FALSE]
-  if (!nrow(selected)) return(invisible(NULL))
-  pdf(path,width=11,height=5.5);on.exit(dev.off(),add=TRUE)
-  for(sid in unique(selected$scenario_id)) {
-    z<-selected[selected$scenario_id==sid,,drop=FALSE]
-    par(mfrow=c(1,2),mar=c(5,5,4,1))
-    for(metric in c('mean_mia_auc_practical','mean_reconstruction_practical')) {
-      x<-z[[metric]];y<-z$rmse;ok<-is.finite(x)&is.finite(y)
-      if(!any(ok)){plot.new();next}
-      cols<-ifelse(z$method=='lrrm_plugin',4,2)
-      plot(x[ok],y[ok],pch=19,col=cols[ok],xlab=metric,ylab='RMSE',
-           main=paste('Scenario',sid,'(empirical attack risk)'))
-      lab<-ifelse(z$method=='lrrm_plugin',paste0('gamma=',z$gamma),z$method)
-      text(x[ok],y[ok],labels=lab[ok],pos=3,cex=.62)
+# Algebraically independent participant-level inverse-recovery implementation.
+wald_direct <- function(Astar,y,eta) {
+  n <- length(y); P <- diag(1/3,3)
+  Theta <- (1-eta)*diag(3)+eta*matrix(1/3,3,3)
+  C <- cbind(diag(2),-1)
+  X <- t((solve(P)%*%solve(Theta))[,Astar,drop=FALSE])*y
+  Z <- X%*%t(C); d <- colMeans(Z); v <- cov(Z)/n
+  as.numeric(crossprod(d,solve(v,d)))
+}
+# Cells indexed by original arm, redraw arm and U interval. Shared cell
+# moments yield exact coupled normal-stage group sums and sums of squares.
+normal_cells <- function(eta) {
+  breaks <- c(0,eta[eta>0],1)
+  cell <- expand.grid(A=1:3,D=1:3,I=seq_len(length(breaks)-1))
+  prob <- diff(breaks)[cell$I]/9
+  map <- do.call(cbind,lapply(eta,function(h) {
+    dest <- ifelse(breaks[cell$I+1]<=h,cell$D,cell$A)
+    outer(dest,1:3,"==")*1
+  }))
+  list(cell=cell,prob=prob,map=map)
+}
+stage_normal <- function(m,n,mu,sd,cells) {
+  ct <- t(rmultinom(m,n,cells$prob)); nc <- ncol(ct)
+  mu0 <- matrix(rep(mu[cells$cell$A],each=m),m,nc)
+  sd0 <- matrix(rep(sd[cells$cell$A],each=m),m,nc)
+  S <- ct*mu0 + sqrt(ct)*sd0*matrix(rnorm(m*nc),m,nc)
+  chis <- matrix(rchisq(m*nc,df=as.vector(pmax(ct-1,0))),m,nc)
+  Q <- S*S/pmax(ct,1) + sd0*sd0*chis
+  # Counts zero -> S=Q=0 exactly.
+  list(S=S%*%cells$map,Q=Q%*%cells$map)
+}
+draw_error <- function(n,kind) {
+  switch(kind,normal=rnorm(n),t5=rt(n,df=5)*sqrt(3/5),
+         lognormal=(exp(rnorm(n))-exp(.5))/sqrt(exp(2)-exp(1)),
+         stop("Unknown error distribution: ",kind))
+}
+stage_individual <- function(m,n,mu,sd,kind,eta) {
+  A <- matrix(sample.int(3,m*n,replace=TRUE),m,n)
+  D <- matrix(sample.int(3,m*n,replace=TRUE),m,n)
+  U <- matrix(runif(m*n),m,n)
+  Y <- matrix(mu[A]+sd[A]*draw_error(m*n,kind),m,n)
+  Y2 <- Y*Y; S <- Q <- matrix(0,m,3*length(eta))
+  for (e in seq_along(eta)) {
+    R <- A; idx <- U<eta[e]; R[idx] <- D[idx]
+    for (j in 1:3) {
+      col <- 3*(e-1)+j; mask <- R==j
+      S[,col] <- rowSums(Y*mask); Q[,col] <- rowSums(Y2*mask)
     }
   }
-  invisible(NULL)
+  list(S=S,Q=Q)
 }
-# Use the same risk metric and identical attack-replication set for both methods.
-# AUC=0.5 is chance-level discrimination; larger AUC is greater measured risk.
-# Matching by mean AUC is exploratory; CI and effective n must be reported.
-matched_privacy <- function(dat, tolerance=AUC_TOL) {
-  methods<-unique(dat$method)
-  syn<-methods[grepl('^synthetic_plugin',methods)]
-  out<-list();j<-0L
-  for(sm in syn) for(g in GAMMA[GAMMA<1]) {
-    a<-dat[dat$method=='lrrm_plugin' & !is.na(dat$gamma) & dat$gamma==g,,drop=FALSE]
-    b<-dat[dat$method==sm,,drop=FALSE]
-    m<-merge(a[,c('rep','estimate','beta3','mia_auc_practical','reconstruction_practical')],
-             b[,c('rep','estimate','mia_auc_practical','reconstruction_practical')],
-             by='rep',suffixes=c('_lrrm','_syn'))
-    ok<-is.finite(m$mia_auc_practical_lrrm)&is.finite(m$mia_auc_practical_syn)
-    v<-m[ok,,drop=FALSE]
-    if(!nrow(v))next
-    dd<-v$mia_auc_practical_lrrm-v$mia_auc_practical_syn
-    risk_diff<-mean(dd);risk_mcse<-if(length(dd)>1)sd(dd)/sqrt(length(dd)) else NA_real_
-    # Utility is estimated on all paired replicates; risk on the attacked subset.
-    mse_a<-(m$estimate_lrrm-m$beta3)^2
-    mse_b<-(m$estimate_syn-m$beta3)^2
-    mse_diff<-mse_a-mse_b
-    j<-j+1L
-    out[[j]]<-data.frame(scenario_id=dat$scenario_id[1],n=dat$n[1],
-      T=dat$T[1],beta3=dat$beta3[1],corr=dat$corr[1],synthetic_method=sm,
-      gamma=g,utility_pairs=nrow(m),privacy_pairs=nrow(v),
-      auc_lrrm=mean(v$mia_auc_practical_lrrm),auc_synthetic=mean(v$mia_auc_practical_syn),
-      auc_difference=risk_diff,auc_mcse=risk_mcse,
-      auc_ci_lower=risk_diff-Z975*risk_mcse,auc_ci_upper=risk_diff+Z975*risk_mcse,
-      matched_point=abs(risk_diff)<=tolerance,
-      matched_ci=all(is.finite(c(risk_mcse,risk_diff))) &&
-        max(abs(risk_diff-Z975*risk_mcse),abs(risk_diff+Z975*risk_mcse))<=tolerance,
-      rmse_lrrm=sqrt(mean(mse_a)),rmse_synthetic=sqrt(mean(mse_b)),
-      mse_difference=mean(mse_diff),
-      mse_mcse=if(nrow(m)>1)sd(mse_diff)/sqrt(nrow(m)) else NA_real_,
-      reconstruction_lrrm=mean_na(v$reconstruction_practical_lrrm),
-      reconstruction_synthetic=mean_na(v$reconstruction_practical_syn))
-  }
-  if(!length(out))return(data.frame())
-  do.call(rbind,out)
-}
-# Empirical Pareto frontier: minimize RMSE and measured membership AUC.
-# Inferences about dominance should use uncertainty, not point estimates alone.
-frontier_summary <- function(sm) {
-  z<-sm[sm$method=='lrrm_plugin' | grepl('^synthetic_plugin',sm$method),,drop=FALSE]
-  z<-z[!(z$method=='lrrm_plugin' & z$gamma>=1) &
-       is.finite(z$rmse)&is.finite(z$mean_mia_auc_practical),,drop=FALSE]
-  if(!nrow(z))return(data.frame())
-  z$pareto_nondominated<-FALSE
-  for(sid in unique(z$scenario_id)){
-    ix<-which(z$scenario_id==sid)
-    for(i in ix){
-      dominates<-(z$rmse[ix]<=z$rmse[i] &
-                  z$mean_mia_auc_practical[ix]<=z$mean_mia_auc_practical[i] &
-                 (z$rmse[ix]<z$rmse[i] |
-                  z$mean_mia_auc_practical[ix]<z$mean_mia_auc_practical[i]))
-      z$pareto_nondominated[i]<-!any(dominates)
+sim_paths <- function(m,N,sc,eta,alternative=FALSE,tol=1e-12) {
+  stopifnot(N%%3==0,eta[1]==0,all(diff(eta)>0),all(eta<1))
+  mu <- rep(sc$common_mean,3)+if (alternative) c(0,.235,.47) else c(0,0,0)
+  sd <- as.numeric(unlist(sc[1,c("sd1","sd2","sd3")],use.names=FALSE))
+  W <- array(NA_real_,c(m,3,length(eta)))
+  S <- Q <- matrix(0,m,3*length(eta))
+  if(sc$error=="normal") cells <- normal_cells(eta)
+  for(k in 1:3) {
+    vv <- if(sc$error=="normal") stage_normal(m,N/3,mu,sd,cells) else
+      stage_individual(m,N/3,mu,sd,sc$error,eta)
+    S <- S+vv$S; Q <- Q+vv$Q
+    for(e in seq_along(eta)) {
+      ix <- 3*(e-1)+1:3
+      W[,k,e] <- wald_fast(S[,ix,drop=FALSE],Q[,ix,drop=FALSE],k*N/3,tol)
     }
   }
-  z[,c('scenario_id','n','T','beta3','corr','method','gamma','reps','rmse',
-       'mean_reject','mean_cover','mean_mia_auc_practical','n_mia_auc_practical',
-       'mean_reconstruction_practical','pareto_nondominated'),drop=FALSE]
+  W
 }
-# Testable algebraic identities and sanity checks, no external packages.
-validate_simulation <- function() {
-  set.seed(SEED+991L);d<-make_data(100L,5L,.25,'AR1');m<-fit_moments(d)
-  y<-release_lrrm(d,1,m)
-  f<-gls(d,y,m$V);f0<-gls(d,d$Y,m$V)
-  checks<-c(gamma1_identity=identical(y,d$Y),
-    gamma1_estimator=max(abs(f$beta-f0$beta))<1e-10,
-    covariance_symmetric=max(abs(m$V-t(m$V)))<1e-10,
-    covariance_positive=min(eigen(m$V,symmetric=TRUE)$values)>0,
-    synthetic_dimension=identical(dim(release_syn(d,m)),dim(d$Y)),
-    clipping_bound=all(row_norm(clip_rows(d$Y,10))<=10+1e-8),
-    auc_perfect=abs(auc_score(c(3,4),c(1,2))-1)<1e-12,
-    auc_chance=abs(auc_score(c(1,4),c(2,3))-.5)<1e-12)
-  data.frame(test=names(checks),pass=unname(checks))
+# In fitting: maximum integer x satisfying the monotone beta score.
+# -1 means not even x=0 qualifies. Inf disables look; never crosses.
+allowed_count <- function(B,target,gamma) {
+  if(upper_cp(0,B,gamma)>target) return(-1L)
+  lo <- 0L; hi <- as.integer(B)
+  while(lo<hi) {
+    mid <- as.integer(ceiling((lo+hi)/2))
+    if(upper_cp(mid,B,gamma)<=target) lo <- mid else hi <- mid-1L
+  }
+  lo
 }
-# Robust restart: every batch is written atomically; finished batches never recomputed.
-atomic_csv<-function(x,p){tmp<-paste0(p,'.tmp');write.csv(x,tmp,row.names=FALSE,na='')
- if(file.exists(p))unlink(p);if(!file.rename(tmp,p))stop('Cannot finalize batch ',p)}
-combine_csv<-function(paths,dest){con<-file(dest,'wt');on.exit(close(con),add=TRUE)
- first<-TRUE
- for(p in paths){inp<-file(p,'rt');line<-0L
-  repeat{v<-readLines(inp,n=10000L,warn=FALSE);if(!length(v))break
-   if(!first&&line==0L)v<-v[-1L]
-   if(length(v))writeLines(v,con);line<-line+1L}
-  close(inp);first<-FALSE}}
-run_all<-function(){dir.create(OUT,recursive=TRUE,showWarnings=FALSE)
- bd<-file.path(OUT,'batches');dir.create(bd,showWarnings=FALSE)
- grid<-expand.grid(n=N_GRID,T=T_GRID,beta3=EFFECT,corr=CORR,KEEP.OUT.ATTRS=FALSE)
- grid$scenario_id<-seq_len(nrow(grid));grid<-grid[,c('scenario_id','n','T','beta3','corr')]
- cfg<-c('VERSION=v8',paste0('SEED=',SEED),paste0('REPS=',REPS),paste0('BATCH=',BATCH),
- paste0('BOOT=',BOOT),paste0('BOOT_EVERY=',BOOT_EVERY),paste0('PRIV_EVERY=',PRIV_EVERY),
- paste0('N=',paste(N_GRID,collapse=',')),paste0('T=',paste(T_GRID,collapse=',')),
- paste0('GAMMA=',paste(GAMMA,collapse=',')),paste0('EFFECT=',paste(EFFECT,collapse=',')),
- paste0('CORR=',paste(CORR,collapse=',')),paste0('EPS=',EPS),paste0('DELTA=',DELTA),
- paste0('CLIP_Y=',CLIP_Y),paste0('CLIP_SCORE=',CLIP_SCORE),
-  paste0('DP_SENS=',DP_SENS),paste0('DP_EVERY=',DP_EVERY),
-  paste0('EPS_GRID=',paste(EPS_GRID,collapse=',')),
-  paste0('CLIP_GRID=',paste(CLIP_GRID,collapse=',')),
-   paste0('SYN_SHRINK=',paste(SYN_SHRINK,collapse=',')),paste0('AUC_TOL=',AUC_TOL))
- cf<-file.path(OUT,'configuration.txt')
- if(file.exists(cf)&&!identical(readLines(cf,warn=FALSE),cfg))stop('Configuration mismatch: use NEW LRRM_OUT')
- if(!file.exists(cf))writeLines(cfg,cf)
- write.csv(grid,file.path(OUT,'scenario_manifest.csv'),row.names=FALSE)
- cat('v8:',nrow(grid),'scenarios,',REPS,'replications; DP SD:',round(DP_Y_SD,3),round(DP_SCORE_SD,3),'\n')
- allpaths<-character();summaries<-list();paired<-list();joint<-list();matched<-list();dp_summaries<-list();dp_paths<-character()
- for(s in seq_len(nrow(grid))){z<-grid[s,];paths<-character()
-  for(lo in seq.int(1L,REPS,by=BATCH)){hi<-min(REPS,lo+BATCH-1L)
-   p<-file.path(bd,sprintf('scenario_%03d_reps_%07d_%07d.csv',s,lo,hi))
-   if(!RESUME||!file.exists(p)){
-    dat<-do.call(rbind,lapply(lo:hi,function(r)run_rep(s,z,r)))
-    atomic_csv(dat,p);cat('Scenario',s,'/',nrow(grid),'reps',lo,'-',hi,'\n')}
-   paths<-c(paths,p)
-    if(DP_SENS){
-      pd<-file.path(bd,sprintf('dp_sensitivity_%03d_reps_%07d_%07d.csv',s,lo,hi))
-      if(!RESUME||!file.exists(pd)){
-        rr<-seq.int(lo,hi);rr<-rr[rr%%DP_EVERY==0L]
-        if(length(rr))atomic_csv(do.call(rbind,lapply(rr,function(r)dp_sensitivity_rep(s,z,r))),pd)
+# Exact smallest pooled finite survivor candidate satisfying all constraints.
+# Need b strictly above the (allowed+1)-th largest survivor statistic
+# in any violating scenario. This handles >= ties without guessing epsilon.
+smallest_boundary <- function(z,max_first) {
+  if(max_first<0L) return(Inf)
+  cutoff <- -Inf
+  for(x in z) if(length(x)>max_first) {
+    i <- length(x)-max_first
+    cutoff <- max(cutoff,sort(x,partial=i)[i])
+  }
+  best <- Inf
+  for(x in z) {
+    q <- x[x>cutoff]
+    if(length(q)) best <- min(best,min(q))
+  }
+  best
+}
+# First crossings, numerical failures at REACHED looks, unresolved = invalid
+# final look with no previous crossing. Earlier invalid looks do not cross,
+# but are retained; all paths count in denominator.
+evaluate <- function(W,b,N) {
+  W <- as.matrix(W); m <- nrow(W)
+  hit <- integer(m); reached_failures <- integer(m)
+  reached_at <- invalid_at <- integer(3)
+  for(k in 1:3) {
+    active <- hit==0L; bad <- !is.finite(W[,k])
+    reached_at[k] <- sum(active)
+    invalid_at[k] <- sum(active&bad)
+    reached_failures <- reached_failures+as.integer(active&bad)
+    hit[active&!bad&W[,k]>=b[k]] <- k
+  }
+  unresolved <- hit==0L&!is.finite(W[,3])
+  nstop <- ifelse(hit==0L,N,hit*N/3)
+  list(hit=hit,reject=hit>0L,stop=nstop,fail=sum(reached_failures),
+       failure_trials=sum(reached_failures>0L),unresolved=sum(unresolved),
+       reached_at=reached_at,invalid_at=invalid_at)
+}
+fit_eta <- function(Ws,e,N,B,cfg) {
+  J <- length(Ws); active <- replicate(J,rep(TRUE,B),simplify=FALSE)
+  b <- rep(Inf,3); aud <- list()
+  increments <- diff(spending(0:3/3,cfg$alpha_fit))
+  gam <- cfg$gamma_fit/(J*3)
+  for(k in 1:3) {
+    allow <- allowed_count(B,increments[k],gam)
+    z <- lapply(seq_len(J),function(j) {
+      w <- Ws[[j]][,k,e]; w[active[[j]]&is.finite(w)]
+    })
+    b[k] <- smallest_boundary(z,allow)
+    for(j in seq_len(J)) {
+      w <- Ws[[j]][,k,e]
+      cross <- active[[j]]&is.finite(w)&w>=b[k]
+      x <- sum(cross); score <- upper_cp(x,B,gam)
+      if(is.finite(b[k])) stopifnot(x<=allow,score<=increments[k]+1e-14)
+      aud[[length(aud)+1L]] <- data.frame(
+        N=N,eta=cfg$eta[e],look=k,Nlook=k*N/3,scenario=cfg$scenarios$scenario[j],
+        B=B,first_crossings=x,first_rate=x/B,target_increment=increments[k],
+        allowed_count=allow,beta_score=score,boundary=b[k],disabled=is.infinite(b[k]),
+        score_pass=score<=increments[k]+1e-14)
+      active[[j]][cross] <- FALSE
+    }
+  }
+  fails <- do.call(rbind,lapply(seq_len(J),function(j) {
+    v <- evaluate(Ws[[j]][,,e],b,N)
+    data.frame(N=N,eta=cfg$eta[e],scenario=cfg$scenarios$scenario[j],B=B,
+               reached_failures=v$fail,failure_trials=v$failure_trials,unresolved=v$unresolved)
+  }))
+  list(boundary=b,audit=do.call(rbind,aud),failures=fails)
+}
+# All streams explicitly separated by phase, size and scenario, never
+# created lazily as a consequence of checkpoint progress.
+make_streams <- function(cfg) {
+  RNGkind("L'Ecuyer-CMRG",normal.kind="Inversion",sample.kind="Rejection")
+  set.seed(cfg$seed); seed <- .Random.seed; streams <- list()
+  for(phase in c("fit","null","alternative")) for(N in cfg$N) {
+    js <- if(phase=="alternative") 1L else seq_len(nrow(cfg$scenarios))
+    for(j in js) {
+      key <- paste(phase,N,cfg$scenarios$scenario[j],sep=":")
+      streams[[key]] <- seed; seed <- parallel::nextRNGStream(seed)
+    }
+  }
+  stopifnot(!anyDuplicated(vapply(streams,paste,collapse=",",FUN.VALUE="")))
+  streams
+}
+set_stream <- function(streams,phase,N,sc) {
+  key <- paste(phase,N,sc,sep=":")
+  if(is.null(streams[[key]])) stop("Missing RNG stream ",key)
+  assign(".Random.seed",streams[[key]],envir=.GlobalEnv)
+}
+fit_N <- function(N,cfg,streams) {
+  B <- cfg$Bcal; E <- length(cfg$eta); J <- nrow(cfg$scenarios)
+  Ws <- vector("list",J)
+  for(j in seq_len(J)) {
+    sc <- cfg$scenarios[j,,drop=FALSE]
+    set_stream(streams,"fit",N,sc$scenario)
+    W <- array(NA_real_,c(B,3,E))
+    for(i in seq.int(1L,B,by=cfg$batch)) {
+      ix <- i:min(B,i+cfg$batch-1L)
+      W[ix,,] <- sim_paths(length(ix),N,sc,cfg$eta,FALSE,cfg$tol)
+    }
+    Ws[[j]] <- W
+    cat("  fitting",N,sc$scenario,"complete\n"); flush.console()
+  }
+  fits <- lapply(seq_len(E),function(e) fit_eta(Ws,e,N,B,cfg))
+  bm <- do.call(rbind,lapply(fits,"[[","boundary"))
+  colnames(bm)<-paste0("b",1:3)
+  rownames(bm)<-as.character(cfg$eta)
+  list(boundaries=bm,audit=do.call(rbind,lapply(fits,"[[","audit")),
+       failures=do.call(rbind,lapply(fits,"[[","failures")))
+}
+# Stream validation in batches; keep vectors of decisions and stopping
+# outcomes (not entire simulated datasets), enabling exact paired summaries.
+validate_panel <- function(N,j,phase,bm,cfg,streams) {
+  M <- cfg$M; E <- length(cfg$eta); sc <- cfg$scenarios[j,,drop=FALSE]
+  set_stream(streams,phase,N,sc$scenario)
+  hit <- matrix(0L,M,E); nstop <- matrix(0,M,E)
+  fail <- ftrial <- unresolved <- numeric(E)
+  reached <- invalid <- matrix(0,E,3)
+  for(i in seq.int(1L,M,by=cfg$batch)) {
+    ix <- i:min(M,i+cfg$batch-1L)
+    W <- sim_paths(length(ix),N,sc,cfg$eta,phase=="alternative",cfg$tol)
+    for(e in seq_len(E)) {
+      v <- evaluate(matrix(W[,,e],nrow=length(ix),ncol=3),bm[e,],N)
+      hit[ix,e] <- v$hit; nstop[ix,e] <- v$stop
+      fail[e] <- fail[e]+v$fail; ftrial[e] <- ftrial[e]+v$failure_trials
+      unresolved[e] <- unresolved[e]+v$unresolved
+      reached[e,] <- reached[e,]+v$reached_at; invalid[e,] <- invalid[e,]+v$invalid_at
+    }
+  }
+  mcse <- function(p) sqrt(p*(1-p)/M)
+  result <- paired <- first <- vector("list",E)
+  for(e in seq_len(E)) {
+    g <- hit[,e]>0; o <- hit[,1]>0; x <- sum(g); xo <- sum(o)
+    go <- sum(g&!o); oo <- sum(!g&o); both <- sum(g&o); neither <- sum(!g&!o)
+    stopifnot(go+oo+both+neither==M,go+both==x,oo+both==xo)
+    if(e==1L) stopifnot(identical(g,o),all(nstop[,e]==nstop[,1]))
+    p <- x/M; po <- xo/M; diff <- as.integer(o)-as.integer(g)
+    dN <- nstop[,e]-nstop[,1]; dis <- (go+oo)/M
+    result[[e]] <- data.frame(N=N,eta=cfg$eta[e],epsilon=epsilon(cfg$eta[e]),
+      scenario=sc$scenario,phase=phase,M=M,rejections=x,rate=p,MCSE=mcse(p),
+      ESS=mean(nstop[,e]),ESS_MCSE=sd(nstop[,e])/sqrt(M),
+      reached_failures=fail[e],failure_trials=ftrial[e],unresolved=unresolved[e],
+      null_simul_upper=if(phase=="null") upper_cp(x,M,cfg$gamma_null) else NA_real_,
+      power_simul_lower=if(phase=="alternative") lower_cp(x,M,cfg$gamma_power) else NA_real_)
+    paired[[e]] <- data.frame(N=N,eta=cfg$eta[e],epsilon=epsilon(cfg$eta[e]),scenario=sc$scenario,
+      phase=phase,M=M,GRD_rejections=x,Original_rejections=xo,GRD_only=go,Original_only=oo,
+      both_reject=both,neither_reject=neither,GRD_rate=p,Original_rate=po,
+      GRD_rate_MCSE=mcse(p),Original_rate_MCSE=mcse(po),
+      GRD_only_rate=go/M,Original_only_rate=oo/M,disagreement=dis,
+      disagreement_MCSE=mcse(dis),power_loss=mean(diff),power_loss_MCSE=sd(diff)/sqrt(M),
+      ESS_G=mean(nstop[,e]),ESS_O=mean(nstop[,1]),ESS_difference=mean(dN),
+      ESS_difference_MCSE=sd(dN)/sqrt(M),GRD_reached_failures=fail[e],
+      GRD_unresolved=unresolved[e],Original_reached_failures=fail[1],
+      Original_unresolved=unresolved[1])
+    first[[e]] <- data.frame(N=N,eta=cfg$eta[e],scenario=sc$scenario,phase=phase,M=M,
+      look=1:3,Nlook=(1:3)*N/3,reached=reached[e,],
+      first_crossings=tabulate(hit[,e],nbins=3),invalid_reached=invalid[e,])
+  }
+  list(validation=do.call(rbind,result),paired=do.call(rbind,paired),first=do.call(rbind,first))
+}
+validate_N <- function(N,bm,cfg,streams) {
+  panels <- vector("list",nrow(cfg$scenarios)+1L)
+  for(j in seq_len(nrow(cfg$scenarios))) {
+    panels[[j]] <- validate_panel(N,j,"null",bm,cfg,streams)
+    cat("  null",N,cfg$scenarios$scenario[j],"complete\n"); flush.console()
+  }
+  panels[[length(panels)]] <- validate_panel(N,1L,"alternative",bm,cfg,streams)
+  cat("  alternative",N,"complete\n")
+  setNames(lapply(c("validation","paired","first"),function(nm)
+    do.call(rbind,lapply(panels,"[[",nm))),c("validation","paired","first"))
+}
+
+# ---- Deterministic tests before expensive runs ------------------------------
+selftest <- function() {
+  RNGkind("L'Ecuyer-CMRG",normal.kind="Inversion",sample.kind="Rejection")
+  set.seed(20261219)
+  stopifnot(abs(spending(1)-.045)<1e-14,spending(0)==0,
+            upper_cp(10,10,.05)==1,lower_cp(0,10,.05)==0)
+  for(rep in 1:20) {
+    N <- 90; A <- sample.int(3,N,TRUE); D <- sample.int(3,N,TRUE)
+    U <- runif(N); Y <- rnorm(N)+c(-.58,-.345,-.11)[A]
+    for(h in etas) {
+      R <- ifelse(U<h,D,A)
+      for(n in c(30,60,90)) {
+        y <- Y[1:n]; r <- R[1:n]
+        S <- matrix(sapply(1:3,function(j) sum(y[r==j])),1)
+        Q <- matrix(sapply(1:3,function(j) sum(y[r==j]^2)),1)
+        a <- wald_fast(S,Q,n); b <- wald_direct(r,y,h)
+        stopifnot(isTRUE(all.equal(a,b,tolerance=1e-9)))
       }
-      if(file.exists(pd))dp_paths<-c(dp_paths,pd)
     }
-   }
-  allpaths<-c(allpaths,paths)
-  # Only one scenario in memory at a time, not all 240,000 datasets.
-  dat<-do.call(rbind,lapply(paths,function(p)read.csv(p,na.strings=c('','NA'))))
-  summaries[[s]]<-summary_method(dat);paired[[s]]<-paired_summary(dat)
-  joint[[s]]<-joint_comparison(dat,summaries[[s]],paired[[s]])
-   matched[[s]]<-matched_privacy(dat)
- }
- sm<-do.call(rbind,summaries);row.names(sm)<-NULL
- ps<-do.call(rbind,paired);row.names(ps)<-NULL
- write.csv(sm,file.path(OUT,'utility_privacy_summary.csv'),row.names=FALSE,na='')
- write.csv(ps,file.path(OUT,'paired_mse_comparison.csv'),row.names=FALSE,na='')
- combine_csv(allpaths,file.path(OUT,'trial_level.csv'))
-  if(DP_SENS&&length(dp_paths)){
-    combine_csv(dp_paths,file.path(OUT,'dp_sensitivity_trial_level.csv'))
-    ds<-read.csv(file.path(OUT,'dp_sensitivity_trial_level.csv'))
-    dsm<-dp_sensitivity_summary(ds)
-    write.csv(dsm,file.path(OUT,'dp_sensitivity_summary.csv'),row.names=FALSE,na='')
-    rm(ds,dsm);gc(verbose=FALSE)
   }
-  # A formal gamma=1 unit test, with the same covariance and estimator.
-  test_gamma1<-function(){set.seed(SEED+991L);d<-make_data(100L,5L,.25,'AR1')
-    mom<-fit_moments(d);y<-release_lrrm(d,1,mom)
-    a<-gls(d,y,mom$V);b<-gls(d,d$Y,mom$V)
-    stopifnot(identical(y,d$Y),max(abs(a$beta-b$beta))<1e-10,
-      max(abs(a$vcov-b$vcov))<1e-10)
-    data.frame(test='gamma1_exact_identity',pass=TRUE,beta_max_diff=max(abs(a$beta-b$beta)),
-      se_max_diff=max(abs(sqrt(diag(a$vcov))-sqrt(diag(b$vcov)))))
+  # Compare optimized candidate logic against exhaustive enumeration incl ties.
+  for(i in 1:100) {
+    z <- replicate(4,sample(1:20,sample(1:30,1),TRUE),simplify=FALSE)
+    allow <- sample(-1:10,1); pool <- sort(unique(unlist(z)))
+    ok <- vapply(pool,function(b) all(vapply(z,function(x) sum(x>=b)<=allow,logical(1))),logical(1))
+    exp <- if(any(ok)) min(pool[ok]) else Inf
+    stopifnot(identical(as.numeric(exp),as.numeric(smallest_boundary(z,allow))))
   }
-  write.csv(test_gamma1(),file.path(OUT,'consistency_tests.csv'),row.names=FALSE)
- dp<-subset(sm,method%in%c('dp_y','dp_score'))
- if(nrow(dp)){pdf(file.path(OUT,'dp_reference_diagnostics.pdf'),width=9,height=5)
-  par(mfrow=c(1,2));boxplot(rmse~method,data=dp,ylab='RMSE',main='DP utility')
-  boxplot(mean_clip_rate~method,data=dp,ylab='Clipping fraction',main='DP clipping');dev.off()}
- comparison <- do.call(rbind, joint)
- write.csv(comparison, file.path(OUT, 'lrrm_vs_synthetic_joint_comparison.csv'),
-           row.names = FALSE, na = '')
- plot_joint_comparison(sm, file.path(OUT, 'privacy_utility_tradeoff.pdf'))
-  matched_all<-do.call(rbind,matched)
-  if(!is.null(matched_all)&&nrow(matched_all))
-    write.csv(matched_all,file.path(OUT,'matched_privacy_comparison.csv'),row.names=FALSE,na='')
-  front<-frontier_summary(sm)
-  if(nrow(front))write.csv(front,file.path(OUT,'privacy_utility_frontier.csv'),row.names=FALSE,na='')
-  checks<-validate_simulation()
-  write.csv(checks,file.path(OUT,'simulation_validation.csv'),row.names=FALSE)
-  if(!all(checks$pass))stop('Simulation validation failed; inspect simulation_validation.csv')
- capture.output(sessionInfo(),file=file.path(OUT,'session_info.txt'))
- writeLines(c('v8 limitations and privacy accounting:',
-  paste0('DP outcome ALTERNATIVE: epsilon=',EPS,', delta=',DELTA,', L2 bound=',CLIP_Y,
-         ', replacement sensitivity=',2*CLIP_Y,', Gaussian SD=',format(DP_Y_SD,digits=8)),
-  paste0('DP score ALTERNATIVE: epsilon=',EPS,', delta=',DELTA,', L2 bound=',CLIP_SCORE,
-         ', replacement sensitivity=',2*CLIP_SCORE,', Gaussian SD=',format(DP_SCORE_SD,digits=8)),
-  'Each DP guarantee applies to ONE release, with public fixed design and public V.',
-  'If both DP releases are published, basic composition gives (2epsilon,2delta)-DP.',
-  'Repeated independent releases require additional privacy composition.',
-  'Diagnostic outputs computed from confidential data are NOT covered by DP guarantees.',
-  'Do not publish raw trial_level, clip rates, fitted moments or other private diagnostics as DP.',
-  'Oracle model parameters are simulation-only, not available in real clinical data.',
-  'Plug-in L-RRM and synthetic are NOT DP; no matched-DP comparison is made.',
-  'Clipping biases the DP estimand; working SEs do not correct this bias.',
-  'Parametric bootstrap uses fitted Gaussian model at fixed public design; misspecification remains.',
-  'Bootstrap coverage is estimated only on selected BOOT_EVERY replications.',
-   'Bootstrap-subset empirical SD is reported separately from full-sample empirical SD.',
-   'DP sensitivity grid rows are ALTERNATIVE mechanisms; do not jointly publish as one DP release.',
-   'DP sensitivity diagnostic CSVs are computed using private simulated data and are NOT DP.',
-   'DP score public H and V must be independent of confidential outcomes.',
-   'gamma=1 is an unprotected reference, not a privacy-preserving method.',
-  'Privacy attacks are nearest-neighbor proxies, not formal disclosure guarantees.',
-  'Practical attacker uses public baseline beta (interaction 0); oracle attacker knows true beta.',
-  'Patient linkage is meaningful only for row-aligned releases; synthetic linkage is NA.',
-  'Paired squared-error comparisons use the same confidential dataset per replication.',
-  'Synthetic covariance shrinkage variants are sensitivity generators, not guaranteed covariance-preserving.',
-   'Empirical AUC matching is not a DP guarantee or proof of privacy equivalence.',
-   'AUC matching requires sufficient overlapping privacy-risk ranges; no match may occur.',
-   'Pareto nondominance is point-estimate based and ignores Monte Carlo uncertainty.',
-   'No matched formally DP L-RRM versus DP synthetic comparison is implemented.',
-   'No MNAR/MAR, irregular visits, GAN/VAE or privately fitted synthetic models.'),
-  file.path(OUT,'LIMITATIONS.txt'))
- cat('Results saved to',normalizePath(OUT),'\n')
- invisible(list(summary=sm,paired=ps,joint=comparison))}
-LRRM_V8_RESULTS<-run_all()
+  # Invalid earlier step is retained; crossing at same threshold is inclusive;
+  # final invalid with no crossing is unresolved; after-crossing invalid ignored.
+  W <- rbind(c(1,2,NA),c(NA,1,NA),c(5,NA,NA),c(0,0,2))
+  v <- evaluate(W,c(5,2,2),90)
+  stopifnot(identical(v$hit,c(2L,0L,1L,3L)),v$fail==2,v$unresolved==1)
+  for(j in c(1,7,8,9)) {
+    W <- sim_paths(10,90,scenarios[j,,drop=FALSE],etas)
+    stopifnot(identical(dim(W),c(10L,3L,6L)),all(is.finite(W)))
+  }
+  # True identity via duplicated original paths, not marginal rates alone.
+  rng <- .Random.seed
+  a <- sim_paths(20,90,scenarios[1,,drop=FALSE],etas)
+  assign(".Random.seed",rng,envir=.GlobalEnv)
+  b <- sim_paths(20,90,scenarios[1,,drop=FALSE],etas)
+  stopifnot(identical(a,b))
+  cat("SELFTEST PASSED: inverse-recovery/fast Wald, boundary/ties, numerical policy, RNG replay, all outcome families.\n")
+}
+
+# ---- Provenance, safe resume, and output -----------------------------------
+md5 <- function(path) unname(as.character(tools::md5sum(path)))
+require_md5 <- function(path,expected) {
+  if(!file.exists(path)||is.na(expected)||!identical(md5(path),expected))
+    stop("Missing or modified file: ",path)
+}
+save_new_rds <- function(obj,path) {
+  if(file.exists(path)) stop("Will not overwrite immutable object: ",path)
+  tmp <- tempfile(tmpdir=dirname(path)); on.exit(unlink(tmp),add=TRUE)
+  saveRDS(obj,tmp,version=3); if(!file.rename(tmp,path)) stop("Atomic rename failed: ",path)
+}
+save_checkpoint <- function(obj,path,signature) {
+  save_new_rds(list(signature=signature,payload=obj),path)
+  writeLines(md5(path),paste0(path,".md5"))
+}
+read_checkpoint <- function(path,signature) {
+  side <- paste0(path,".md5")
+  if(!file.exists(side)) stop("Checkpoint lacks checksum: ",path)
+  expected <- readLines(side,warn=FALSE); if(length(expected)!=1L) stop("Invalid sidecar ",side)
+  require_md5(path,expected)
+  obj <- readRDS(path); if(!identical(obj$signature,signature)) stop("Checkpoint signature mismatch: ",path)
+  obj$payload
+}
+write_csv <- function(x,out,name) {
+  # CSV for summaries; use the RDS object for exact binary boundaries.
+  write.table(x,file.path(out,name),sep=",",row.names=FALSE,col.names=TRUE,
+              quote=TRUE,na="NA",qmethod="double")
+}
+summarize_run <- function(cfg,fit,val,bd,out) {
+  audit <- do.call(rbind,lapply(fit,"[[","audit"))
+  failure <- do.call(rbind,lapply(fit,"[[","failures"))
+  validated <- do.call(rbind,lapply(val,"[[","validation"))
+  paired <- do.call(rbind,lapply(val,"[[","paired"))
+  first <- do.call(rbind,lapply(val,"[[","first"))
+  null <- validated[validated$phase=="null",]; alt <- validated[validated$phase=="alternative",]
+  stopifnot(nrow(null)==cfg$J0,nrow(alt)==cfg$J1,nrow(audit)==cfg$J0*3)
+  stopifnot(!anyDuplicated(null[c("N","eta","scenario")]),!anyDuplicated(alt[c("N","eta")]))
+  power <- do.call(rbind,lapply(seq_len(nrow(alt)),function(i) {
+    a <- alt[i,]; n <- null[null$N==a$N&null$eta==a$eta,]
+    f <- failure[failure$N==a$N&failure$eta==a$eta,]
+    ca <- audit[audit$N==a$N&audit$eta==a$eta,]
+    stopifnot(nrow(n)==9L,nrow(f)==9L,nrow(ca)==27L)
+    npass <- all(n$null_simul_upper<=cfg$alpha)
+    fpass <- sum(c(f$reached_failures,f$unresolved,n$reached_failures,n$unresolved,
+                   a$reached_failures,a$unresolved))==0
+    # Disabled looks are reported separately; the manuscript eligibility
+    # criterion is independent Type-I upper limits plus zero numerical failures.
+    data.frame(N=a$N,eta=a$eta,epsilon=a$epsilon,min_TypeI=min(n$rate),
+      max_TypeI=max(n$rate),max_simultaneous_upper=max(n$null_simul_upper),
+      null_pass=npass,numerical_pass=fpass,disabled_looks=length(unique(ca$look[ca$disabled])),
+      eligible=npass&fpass,power=a$rate,power_MCSE=a$MCSE,
+      power_simultaneous_lower=a$power_simul_lower,ESS=a$ESS,
+      output_status=if(cfg$mode=="full") "new_formal_simulation" else "exploratory_not_formal")
+  }))
+  targets <- do.call(rbind,lapply(c(.8,.9),function(target)
+    do.call(rbind,lapply(cfg$eta,function(h) {
+      p <- power[power$eta==h & power$eligible & power$power_simultaneous_lower>=target,]
+      if(nrow(p)) p <- p[which.min(p$N),,drop=FALSE]
+      pp <- power[power$eta==h & power$eligible & power$power>=target,]
+      data.frame(target=target,eta=h,N_point_estimate=if(nrow(pp)) min(pp$N) else NA,
+        N=if(nrow(p)) p$N else NA,point_power=if(nrow(p)) p$power else NA,
+        power_lower=if(nrow(p)) p$power_simultaneous_lower else NA,
+        epsilon=epsilon(h),status=if(nrow(p)) "reached_on_tested_grid" else "not_reached_on_tested_grid")
+    }))))
+  targets$SIF <- vapply(seq_len(nrow(targets)),function(i) {
+    base <- targets$N[targets$target==targets$target[i]&targets$eta==0]
+    if(is.na(base)||is.na(targets$N[i])) NA_real_ else targets$N[i]/base
+  },numeric(1))
+  selected <- do.call(rbind,lapply(seq_len(nrow(targets)),function(i) {
+    t <- targets[i,]
+    if(is.na(t$N)) return(NULL)
+    p <- paired[paired$phase=="alternative"&paired$N==t$N&paired$eta==t$eta,,drop=FALSE]
+    stopifnot(nrow(p)==1L)
+    cbind(target=t$target,p,power_simultaneous_lower=t$power_lower,SIF=t$SIF)
+  }))
+  if(is.null(selected)) selected <- cbind(target=numeric(0),paired[FALSE,],
+                                    power_simultaneous_lower=numeric(0),SIF=numeric(0))
+  write_csv(audit,out,"calibration_audit.csv"); write_csv(failure,out,"calibration_failures.csv")
+  write_csv(validated,out,"validation_all.csv"); write_csv(null,out,"null_validation.csv")
+  write_csv(paired,out,"paired_all.csv"); write_csv(first,out,"first_crossings.csv")
+  write_csv(power,out,"power_grid.csv"); write_csv(targets,out,"sample_size_targets.csv")
+  write_csv(selected,out,"power_compensated_paired.csv")
+  write_csv(paired[paired$phase=="alternative"&paired$N==360,,drop=FALSE],
+            out,"paired_N360_matched_alternative.csv")
+  # Compact manuscript-friendly percentage summaries.
+  if(nrow(selected)) {
+    compact <- data.frame(target=100*selected$target,N=selected$N,eta=selected$eta,
+     epsilon=selected$epsilon,GRD_power_pct=100*selected$GRD_rate,
+     original_power_pct=100*selected$Original_rate,GRD_only_pct=100*selected$GRD_only_rate,
+     original_only_pct=100*selected$Original_only_rate,disagreement_pct=100*selected$disagreement,
+     ESS_G=selected$ESS_G,ESS_O=selected$ESS_O,SIF=selected$SIF)
+  } else compact <- data.frame(target=numeric(0),N=numeric(0),eta=numeric(0),
+     epsilon=numeric(0),GRD_power_pct=numeric(0),original_power_pct=numeric(0),
+     GRD_only_pct=numeric(0),original_only_pct=numeric(0),disagreement_pct=numeric(0),
+     ESS_G=numeric(0),ESS_O=numeric(0),SIF=numeric(0))
+  write_csv(compact,out,"manuscript_power_compensated.csv")
+  pdf(file.path(out,"power_vs_N.pdf"),width=8,height=5.5)
+  plot(range(cfg$N),c(0,1),type="n",xlab="Maximum finalized sample size",ylab="Matched-alternative power")
+  abline(h=c(.8,.9),col="grey50",lty=2)
+  cols <- grDevices::hcl.colors(length(cfg$eta),"Dark 3")
+  for(e in seq_along(cfg$eta)) {
+    pp <- power[power$eta==cfg$eta[e],]; pp <- pp[order(pp$N),]
+    lines(pp$N,pp$power,col=cols[e],lwd=2)
+    points(pp$N,pp$power,pch=ifelse(pp$eligible,16,1),col=cols[e])
+  }
+  legend("bottomright",legend=paste0("eta=",cfg$eta),col=cols,lty=1,pch=16,bty="n")
+  dev.off()
+  report <- c(paste("Run mode:",cfg$mode),paste("New source version:",version),
+    sprintf("Null configurations: %d; matched alternatives: %d",nrow(null),nrow(alt)),
+    sprintf("Observed Type I range: %.6f to %.6f",min(null$rate),max(null$rate)),
+    sprintf("Maximum simultaneous null upper limit: %.6f",max(null$null_simul_upper)),
+    sprintf("Eligible designs: %d / %d",sum(power$eligible),nrow(power)),
+    sprintf("Disabled fitted boundaries: %d",sum(is.infinite(as.matrix(bd[,paste0("b",1:3)])))),
+    sprintf("Reached calibration failures: %d; unresolved: %d",sum(failure$reached_failures),sum(failure$unresolved)),
+    sprintf("Reached validation failures: %d; unresolved: %d",sum(validated$reached_failures),sum(validated$unresolved)),
+    "Bonferroni null and power families are separate and conditional on frozen boundaries and fixed grid.",
+    "No validation-driven adjustment is permitted. No DMC human acceptability or timing results are generated.",
+    if(cfg$mode!="full") "EXPLORATORY ONLY: not valid as replacement formal manuscript results." else
+      "NEW formal run. Compare and report separately from the older archive; no guarantee the grid passes.")
+  writeLines(report,file.path(out,"run_summary.txt"))
+  cat(paste(report,collapse="\n"),"\n")
+}
+main <- function() {
+  args <- commandArgs(trailingOnly=TRUE)
+  getarg <- function(key,default=NULL) {
+    a <- grep(paste0("^--",key,"="),args,value=TRUE)
+    if(length(a)>1) stop("Repeated argument: ",key)
+    if(length(a)) sub(paste0("^--",key,"="),"",a) else default
+  }
+  if(any(!grepl("^--(mode|out|seed|batch)=",args)&args!="--resume")) stop("Unknown option; see README")
+  mode <- getarg("mode","quick")
+  if(!mode%in%c("selftest","quick","pilot","full")) stop("Unknown mode")
+  selftest(); if(mode=="selftest") return(invisible(NULL))
+  sourcearg <- grep("^--file=",commandArgs(FALSE),value=TRUE)
+  if(length(sourcearg)!=1L) stop("Use Rscript, not source(), so executed source can be archived.")
+  source <- normalizePath(sub("^--file=","",sourcearg),mustWork=TRUE)
+  out <- getarg("out",paste0("GRD_new_",mode))
+  seed <- as.integer(getarg("seed","20270115"))
+  if(is.na(seed)||seed<=0||seed==3055302L) stop("Use a positive new seed distinct from old 3055302")
+  cfg <- list(version=version,mode=mode,
+    N=if(mode=="full") sizes else c(360L,540L),eta=etas,seed=seed,
+    batch=as.integer(getarg("batch","512")),
+    Bcal=as.integer(switch(mode,quick=2000,pilot=20000,full=300000)),
+    M=as.integer(switch(mode,quick=2000,pilot=10000,full=50000)),
+    alpha=.05,alpha_fit=.045,gamma_fit=.05,tol=1e-12,scenarios=scenarios,
+    R_version=R.version.string,R_platform=R.version$platform)
+  if(is.na(cfg$batch)||cfg$batch<2L) stop("batch must be >=2")
+  cfg$J0 <- length(cfg$N)*length(cfg$eta)*nrow(cfg$scenarios)
+  cfg$J1 <- length(cfg$N)*length(cfg$eta)
+  cfg$gamma_null <- .05/cfg$J0; cfg$gamma_power <- .05/cfg$J1
+  cfg$source_md5 <- md5(source)
+  if(is.na(cfg$source_md5)) stop("Cannot checksum executed source")
+  exists <- dir.exists(out)
+  if(exists&&!("--resume"%in%args)) stop("Output directory exists; choose new --out or explicit --resume")
+  if(!exists&&"--resume"%in%args) stop("Resume requested but output directory absent")
+  if(!exists) {
+    dir.create(out,recursive=TRUE); if(!dir.exists(out)) stop("Cannot create output directory")
+    out <- normalizePath(out)
+    if(!file.copy(source,file.path(out,"executed_source.R"))) stop("Source archive failed")
+    require_md5(file.path(out,"executed_source.R"),cfg$source_md5)
+    save_new_rds(cfg,file.path(out,"config.rds"))
+    streams <- make_streams(cfg)
+    save_new_rds(streams,file.path(out,"rng_streams.rds"))
+    writeLines(capture.output(str(cfg)),file.path(out,"run_settings.txt"))
+    writeLines(capture.output(sessionInfo()),file.path(out,"session_info.txt"))
+    writeLines(c(paste("Working directory:",getwd()),"Command:",commandArgs(FALSE)),
+               file.path(out,"invocation.txt"))
+    write_csv(cfg$scenarios,out,"scenario_manifest.csv")
+    meta <- c(config=md5(file.path(out,"config.rds")),
+              streams=md5(file.path(out,"rng_streams.rds")),source=cfg$source_md5)
+    save_new_rds(meta,file.path(out,"provenance.rds"))
+  } else {
+    out <- normalizePath(out)
+    meta <- readRDS(file.path(out,"provenance.rds"))
+    require_md5(file.path(out,"config.rds"),unname(meta["config"]))
+    require_md5(file.path(out,"rng_streams.rds"),unname(meta["streams"]))
+    require_md5(file.path(out,"executed_source.R"),unname(meta["source"]))
+    if(!identical(readRDS(file.path(out,"config.rds")),cfg)) stop("Configuration/source/platform changed; start new output")
+    streams <- readRDS(file.path(out,"rng_streams.rds"))
+    cat(paste(Sys.time(),paste(commandArgs(FALSE),collapse=" "),"\n"),
+        file=file.path(out,"resume_log.txt"),append=TRUE)
+  }
+  signature <- paste(unname(meta),collapse=":")
+  lock <- file.path(out,"RUNNING.lock")
+  if(!dir.create(lock,showWarnings=FALSE)) stop("Run lock exists. After confirming no R process is running, remove stale RUNNING.lock before retry.")
+  on.exit(unlink(lock,recursive=TRUE),add=TRUE)
+  fit <- val <- setNames(vector("list",length(cfg$N)),as.character(cfg$N))
+  frozen_path <- file.path(out,"frozen_boundaries.rds")
+  # Fit every size first; never perform new fitting after freeze.
+  for(N in cfg$N) {
+    path <- file.path(out,paste0("frozen_N",N,".rds"))
+    key <- paste(signature,"fit",N,sep=":")
+    if(file.exists(path)) fit[[as.character(N)]] <- read_checkpoint(path,key) else {
+      if(file.exists(frozen_path)) stop("Missing fitting checkpoint after freeze")
+      cat("Fitting maximum N =",N,"\n")
+      f <- fit_N(N,cfg,streams); save_checkpoint(f,path,key); fit[[as.character(N)]] <- f
+      gc()
+    }
+  }
+  bd <- do.call(rbind,lapply(cfg$N,function(N) {
+    b <- fit[[as.character(N)]]$boundaries
+    data.frame(N=N,eta=cfg$eta,epsilon=epsilon(cfg$eta),b,row.names=NULL)
+  }))
+  if(file.exists(frozen_path)) {
+    existing <- read_checkpoint(frozen_path,paste0(signature,":all_frozen"))
+    if(!identical(existing,bd)) stop("Frozen boundary object differs from fitting checkpoints")
+  } else {
+    save_checkpoint(bd,frozen_path,paste0(signature,":all_frozen"))
+  }
+  frozen_md5 <- md5(frozen_path)
+  write_csv(bd,out,"frozen_boundaries.csv")
+  cat("All boundary vectors frozen; beginning independent validation.\n")
+  for(N in cfg$N) {
+    require_md5(frozen_path,frozen_md5)
+    bm <- as.matrix(bd[bd$N==N,paste0("b",1:3),drop=FALSE])
+    path <- file.path(out,paste0("validation_N",N,".rds"))
+    key <- paste(signature,frozen_md5,"validation",N,sep=":")
+    if(file.exists(path)) val[[as.character(N)]] <- read_checkpoint(path,key) else {
+      cat("Validating maximum N =",N,"\n")
+      v <- validate_N(N,bm,cfg,streams); save_checkpoint(v,path,key); val[[as.character(N)]] <- v
+      gc()
+    }
+  }
+  summarize_run(cfg,fit,val,bd,out)
+  files <- list.files(out,full.names=TRUE,recursive=FALSE)
+  files <- files[!dir.exists(files)&basename(files)!="checksums.csv"]
+  write_csv(data.frame(file=basename(files),md5=unname(tools::md5sum(files)),
+                       bytes=file.info(files)$size),out,"checksums.csv")
+  cat("Completed. New run archived in:",out,"\n")
+}
+if(sys.nframe()==0L) main()
